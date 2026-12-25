@@ -2,6 +2,7 @@ package com.eazaz.ezplayer
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaDataSource
 import android.net.Uri
 import android.os.Environment
 import android.security.keystore.KeyGenParameterSpec
@@ -183,6 +184,7 @@ object Vault {
                 it.last = was?.last ?: j.optLong("last")
                 it.done = was?.done ?: j.optBoolean("done")
                 it.fav = was?.fav ?: j.optBoolean("fav")
+                if (it.duration <= 0) it.duration = was?.duration ?: 0
             }
         }
         alias = toMap(o.optJSONObject("alias") ?: JSONObject())
@@ -212,6 +214,11 @@ object Vault {
 
     fun lang(k: String): String? = langs[k]
 
+    fun saveLength(v: Video, ms: Long) {
+        val k = key ?: return
+        writer.execute { runCatching { edit(k) { o -> item(o, v.vaultId!!)?.put("dur", ms) } } }
+    }
+
     fun setLang(name: String, v: String) {
         val k = key ?: return
         langs = langs + (name to v)
@@ -235,10 +242,46 @@ object Vault {
 
     fun thumb(v: Video): Bitmap? {
         val k = key ?: return null
-        val f = File(dir, v.vaultId + ".t")
-        if (!f.exists()) return null
-        val b = Crypto.open(k, f.readBytes())
-        return BitmapFactory.decodeByteArray(b, 0, b.size)
+        val id = v.vaultId!!
+        val f = File(dir, "$id.p")
+        if (f.exists()) runCatching { Crypto.open(k, f.readBytes()) }.getOrNull()?.let { return BitmapFactory.decodeByteArray(it, 0, it.size) }
+        // Locked by version 1.1 or older: make a new picture from the locked video itself
+        val b = Thumbs.frame(Thumbs.fifth(v)) { it.setDataSource(reader(k, id)) } ?: return null
+        if (file(id).exists()) {
+            savePicture(k, id, b)
+            File(dir, "$id.t").delete()
+        }
+        return b
+    }
+
+    private fun savePicture(k: ByteArray, id: String, b: Bitmap): File {
+        val o = ByteArrayOutputStream()
+        b.compress(Bitmap.CompressFormat.JPEG, 82, o)
+        val tmp = File(dir, "$id.${System.nanoTime()}.part")
+        tmp.writeBytes(Crypto.seal(k, o.toByteArray()))
+        val f = File(dir, "$id.p")
+        tmp.renameTo(f)
+        return f
+    }
+
+    /** Lets Android take a picture out of a locked video without writing it anywhere. */
+    fun reader(k: ByteArray, id: String): MediaDataSource = object : MediaDataSource() {
+        private val open = openFile(k, id)
+        private val size = open.first.length() - Crypto.HEADER
+
+        @Synchronized
+        override fun readAt(at: Long, b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            if (at >= size) return -1
+            val (f, iv) = open
+            f.seek(Crypto.HEADER + at)
+            val n = f.read(b, off, minOf(len.toLong(), size - at).toInt())
+            if (n > 0) Crypto.ctr(k, iv, at).update(b, off, n, b, off)
+            return n
+        }
+
+        override fun getSize() = size
+        override fun close() = open.first.close()
     }
 
     /** Subtitle files that were locked together with the video: name and address. */
@@ -265,13 +308,7 @@ object Vault {
             if (!tmp.renameTo(out)) throw IOException("Could not save the locked video")
             made.add(out)
             runCatching {
-                Thumbs.make(v)?.let { b ->
-                    val o = ByteArrayOutputStream()
-                    b.compress(Bitmap.CompressFormat.JPEG, 82, o)
-                    val f = File(dir, "$id.t")
-                    f.writeBytes(Crypto.seal(k, o.toByteArray()))
-                    made.add(f)
-                }
+                Thumbs.make(v)?.let { made.add(savePicture(k, id, it)) }
             }
             val subs = Library.subtitlesOf(src).filter { it.length() < 20_000_000 }
             val subList = JSONArray()
@@ -293,7 +330,7 @@ object Vault {
             val gone = src.delete()
             for (s in subs) s.delete()
             States.remove(v.path)
-            File(app.cacheDir, "thumbs").listFiles { f -> f.name.startsWith(Integer.toHexString(v.path.hashCode()) + "_") }?.forEach { it.delete() }
+            Thumbs.forget(v)
             Library.scan(listOf(v.path))
             if (!gone) throw IOException("${v.name} is locked, but the original could not be deleted. Delete it yourself.")
         } finally {
@@ -354,6 +391,7 @@ object Vault {
         }
         file(id).delete()
         File(dir, "$id.t").delete()
+        File(dir, "$id.p").delete()
         for (i in 0 until subs.length()) File(dir, subs.getJSONObject(i).getString("id") + ".s").delete()
     }
 

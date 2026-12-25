@@ -89,11 +89,11 @@ class MainActivity : Activity() {
         Jobs.listeners.add(onJobs)
         Jobs.onFinish = { error ->
             if (error != null) say(error, true)
-            Library.refresh { refreshAll() }
+            Library.refresh { refreshAll(); Lengths.fix { refreshLists() } }
         }
         push(if (allowed()) HomeScreen(this, false) else AccessScreen(this), false)
         pending = intent
-        if (allowed() && !Jobs.busy) bg({ Vault.tidy() }) {}
+        if (allowed() && !Jobs.busy) bg({ Vault.tidy(); Thumbs.removeOld() }) {}
         showCrash()
     }
 
@@ -124,6 +124,7 @@ class MainActivity : Activity() {
         }
         Library.refresh {
             refreshAll()
+            Lengths.fix { refreshLists() }
             pending?.let { pending = null; openFromOutside(it) }
         }
     }
@@ -230,6 +231,11 @@ class MainActivity : Activity() {
         } else super.onBackPressed()
     }
 
+    /** Only the video lists, so a settings page never jumps while lengths are being read. */
+    fun refreshLists() {
+        for (s in stack.toList()) if (s is HomeScreen || s is FolderScreen) s.refresh()
+    }
+
     fun refreshAll() {
         for (s in stack.toList()) s.refresh()
     }
@@ -301,7 +307,7 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- private
 
-    fun openPrivate() = withVault { push(HomeScreen(this, true)) }
+    fun openPrivate() = withVault { push(HomeScreen(this, true)); Lengths.fix { refreshLists() } }
 
     /** Asks for the password first when Private is locked, or sets one on first use. */
     private fun withVault(run: () -> Unit) = when {

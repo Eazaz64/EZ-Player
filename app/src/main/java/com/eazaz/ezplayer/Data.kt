@@ -91,11 +91,15 @@ fun toMap(o: JSONObject): Map<String, String> {
 
 /** Remembers where each normal video was stopped. Private videos never go in here. */
 object States {
-    private class Db(c: Context) : SQLiteOpenHelper(c, "state.db", null, 1) {
-        override fun onCreate(db: SQLiteDatabase) =
+    private class Db(c: Context) : SQLiteOpenHelper(c, "state.db", null, 2) {
+        override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE s(path TEXT PRIMARY KEY, pos INTEGER, last INTEGER, done INTEGER, fav INTEGER)")
+            onUpgrade(db, 1, 2)
+        }
 
-        override fun onUpgrade(db: SQLiteDatabase, a: Int, b: Int) = Unit
+        // Version 2 also remembers lengths that Android does not know
+        override fun onUpgrade(db: SQLiteDatabase, a: Int, b: Int) =
+            db.execSQL("CREATE TABLE IF NOT EXISTS d(path TEXT PRIMARY KEY, size INTEGER, dur INTEGER)")
     }
 
     private val db by lazy { Db(app) }
@@ -111,6 +115,18 @@ object States {
                 it.fav = c.getInt(4) == 1
             }
         }
+        if (list.any { it.duration <= 0 }) db.readableDatabase.rawQuery("SELECT path,size,dur FROM d", null).use { c ->
+            while (c.moveToNext()) m[c.getString(0)]?.let { if (it.duration <= 0 && it.size == c.getLong(1)) it.duration = c.getLong(2) }
+        }
+    }
+
+    @Synchronized
+    fun saveLength(v: Video, ms: Long) {
+        val cv = ContentValues()
+        cv.put("path", v.path)
+        cv.put("size", v.size)
+        cv.put("dur", ms)
+        db.writableDatabase.insertWithOnConflict("d", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     @Synchronized
@@ -138,6 +154,53 @@ fun saveState(v: Video) {
         if (it !== v) { it.pos = v.pos; it.last = v.last; it.done = v.done; it.fav = v.fav }
     }
     if (v.private) Vault.saveState(v) else io.execute { runCatching { States.save(v) } }
+}
+
+/** Finds the length of videos when Android's own list says 0, then remembers it. */
+object Lengths {
+    private val worker = Executors.newSingleThreadExecutor()
+    private val failed = java.util.Collections.synchronizedSet(HashSet<String>())
+    @Volatile private var busy = false
+
+    /** Reads the missing lengths in the background. [show] updates the screen now and then. */
+    fun fix(show: () -> Unit) {
+        if (busy) return
+        val list = (Library.videos + Vault.videos).filter { it.duration <= 0 && it.link == null && it.key !in failed }
+        if (list.isEmpty()) return
+        busy = true
+        worker.execute {
+            var shown = System.currentTimeMillis()
+            for (v in list) {
+                val ms = runCatching { read(v) }.getOrDefault(0L)
+                if (ms > 0) learn(v, ms) else if (!v.private || Vault.isOpen) failed.add(v.key)
+                val t = System.currentTimeMillis()
+                if (t - shown > 2500) {
+                    shown = t
+                    ui.post(show)
+                }
+            }
+            busy = false
+            ui.post(show)
+        }
+    }
+
+    private fun read(v: Video): Long {
+        val r = MediaMetadataRetriever()
+        try {
+            if (v.private) r.setDataSource(Vault.reader(Vault.session ?: return 0, v.vaultId!!)) else r.setDataSource(v.path)
+            return r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
+        } finally {
+            runCatching { r.release() }
+        }
+    }
+
+    /** Also used by the player, which knows the length of every video that it can play. */
+    fun learn(v: Video, ms: Long) {
+        v.duration = ms
+        // The list may have been read again since, so update the copy on screen too
+        (if (v.private) Vault.videos else Library.videos).firstOrNull { it.key == v.key }?.duration = ms
+        if (v.private) Vault.saveLength(v, ms) else runCatching { States.saveLength(v, ms) }
+    }
 }
 
 object Library {
@@ -249,20 +312,26 @@ object Thumbs {
 
     fun color(v: Video?) = tint[(v?.name.hashCode() and 0x7fffffff) % tint.size]
 
-    fun into(img: ImageView, v: Video?) {
-        img.setTag(R.id.thumb, v?.key)
+    /** The normal picture of a video, from 20% into it. */
+    fun into(img: ImageView, v: Video?) = show(img, v, v?.key.orEmpty()) { load(it) }
+
+    /** Continue watching: the scene where the user stopped. */
+    fun scene(img: ImageView, v: Video) = show(img, v, v.key + "@" + v.pos / 1000) { loadScene(it) ?: load(it) }
+
+    private fun show(img: ImageView, v: Video?, tag: String, work: (Video) -> Bitmap?) {
+        img.setTag(R.id.thumb, tag)
         img.background = GradientDrawable().apply { setColor(color(v)) }
         if (v == null) return img.setImageDrawable(null)
-        val hit = mem.get(v.key)
+        val hit = mem.get(tag)
         if (hit != null) return img.setImageBitmap(hit)
         img.setImageDrawable(null)
         pool.execute {
-            if (img.getTag(R.id.thumb) != v.key) return@execute       // scrolled away already
-            val b = runCatching { load(v) }.getOrNull() ?: return@execute
+            if (img.getTag(R.id.thumb) != tag) return@execute       // scrolled away already
+            val b = runCatching { work(v) }.getOrNull() ?: return@execute
             ui.post {
                 if (v.private && !Vault.isOpen) return@post
-                mem.put(v.key, b)
-                if (img.getTag(R.id.thumb) == v.key) {
+                mem.put(tag, b)
+                if (img.getTag(R.id.thumb) == tag) {
                     img.setImageBitmap(b)
                     img.alpha = 0f
                     img.animate().alpha(1f).setDuration(140).start()
@@ -275,24 +344,56 @@ object Thumbs {
         for (k in mem.snapshot().keys) if (k.startsWith("vault:")) mem.remove(k)
     }
 
-    private fun load(v: Video): Bitmap? {
-        if (v.private) return Vault.thumb(v)
-        val f = File(app.cacheDir, "thumbs/" + Integer.toHexString(v.path.hashCode()) + "_" + java.lang.Long.toHexString(v.size + v.date))
+    private val dir: File get() = File(app.cacheDir, "pictures")
+    private fun prefix(v: Video) = Integer.toHexString(v.path.hashCode()) + "_"
+
+    /** Removes every saved picture of a video, for example after it was locked. */
+    fun forget(v: Video) {
+        dir.listFiles { f -> f.name.startsWith(prefix(v)) }?.forEach { it.delete() }
+    }
+
+    /** The pictures of version 1.1 and older came from the black start of the video. */
+    fun removeOld() {
+        File(app.cacheDir, "thumbs").deleteRecursively()
+    }
+
+    private fun saved(name: String, make: () -> Bitmap?): Bitmap? {
+        val f = File(dir, name)
         if (f.exists()) BitmapFactory.decodeFile(f.path)?.let { return it }
-        val b = make(v) ?: return null
-        f.parentFile?.mkdirs()
+        val b = make() ?: return null
+        dir.mkdirs()
         val tmp = File(f.path + "." + System.nanoTime())
         tmp.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 82, it) }
         tmp.renameTo(f)
         return b
     }
 
-    fun make(v: Video): Bitmap? {
-        if (v.mediaId >= 0) runCatching { return app.contentResolver.loadThumbnail(Library.uri(v), Size(480, 480), null) }
+    private fun load(v: Video): Bitmap? =
+        if (v.private) Vault.thumb(v) else saved(prefix(v) + java.lang.Long.toHexString(v.size + v.date)) { make(v) }
+
+    private fun loadScene(v: Video): Bitmap? {
+        val at = if (v.duration > 0) v.pos.coerceIn(0, maxOf(0, v.duration - 1000)) else v.pos
+        // Private scenes stay in memory only and are never written to the phone
+        if (v.private) return Vault.session?.let { k -> frame(at) { it.setDataSource(Vault.reader(k, v.vaultId!!)) } }
+        val name = prefix(v) + "s" + v.pos / 1000
+        dir.listFiles { f -> f.name.startsWith(prefix(v) + "s") && f.name != name }?.forEach { it.delete() }
+        return saved(name) { frame(at) { it.setDataSource(v.path) } }
+    }
+
+    /** A picture from 20% into the video, because many videos start with a black screen. */
+    fun make(v: Video): Bitmap? =
+        frame(fifth(v)) { it.setDataSource(v.path) }
+            ?: if (v.mediaId >= 0) runCatching { app.contentResolver.loadThumbnail(Library.uri(v), Size(480, 480), null) }.getOrNull() else null
+
+    /** -1 when the length is not known yet: then [frame] asks the video itself. */
+    fun fifth(v: Video) = if (v.duration > 0) v.duration / 5 else -1L
+
+    fun frame(ms: Long, open: (MediaMetadataRetriever) -> Unit): Bitmap? {
         val r = MediaMetadataRetriever()
         return try {
-            r.setDataSource(v.path)
-            r.getScaledFrameAtTime(minOf(v.duration / 5, 60_000L) * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
+            open(r)
+            val at = if (ms >= 0) ms else (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 5
+            r.getScaledFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
         } catch (e: Exception) {
             null
         } finally {

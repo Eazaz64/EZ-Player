@@ -477,7 +477,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
             .setPreferredAudioLanguage(part["a"]?.ifEmpty { null } ?: Prefs.audioLang)
             .setPreferredTextLanguage(part["s"]?.takeIf { it.isNotEmpty() && !off } ?: Prefs.subLang)
             .build()
-        val begin = if (from >= 0) from else if (Prefs.resume && v.started && v.pos < v.duration - 3000) v.pos else 0L
+        val begin = if (from >= 0) from else if (Prefs.resume && v.started && (v.duration <= 0 || v.pos < v.duration - 3000)) v.pos else 0L
         if (from < 0 && begin > 0) flash("Continuing from ${fmtClock(begin)}")
         player.setMediaItem(item(v), begin)
         player.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
@@ -528,6 +528,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                 ready = true
                 if (player.duration > 0) {
                     line.length = player.duration
+                    if (video.duration <= 0) Lengths.learn(video, player.duration)
                     end.text = fmtClock(player.duration)
                 }
             }

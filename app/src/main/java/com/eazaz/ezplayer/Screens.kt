@@ -244,7 +244,7 @@ class FolderScreen(a: MainActivity, private val priv: Boolean, private val key: 
     private val tiles = TileAdapter<Video>(a, { maxOf(2, Prefs.cols - 1) }, 0.6f, { t, v ->
         Thumbs.into(t.img, v)
         t.name.text = v.title
-        t.sub.text = if (v.started) fmtLong(v.duration - v.pos) + " left" else if (v.done) "Watched" else fmtSize(v.size)
+        t.sub.text = if (v.started) timeLeft(v) else if (v.done) "Watched" else fmtSize(v.size)
         t.label.text = fmtLong(v.duration)
         t.bar.visibility = if (v.started) View.VISIBLE else View.GONE
         t.bar.value = if (v.duration > 0) v.pos.toFloat() / v.duration else 0f
@@ -387,7 +387,7 @@ class VideoRow(private val a: MainActivity, pick: Boolean = false) : LinearLayou
         val job = Jobs.now?.takeIf { it.current?.key == v.key }
         info.text = if (job != null) job.verb + ", " + fmtSize(v.size) else fmtSize(v.size) + " · " + v.ext + if (v.fav) " · ♥" else ""
         state.visibility = if (job == null && !v.started && !v.done) View.GONE else View.VISIBLE
-        state.text = if (job != null) "${(job.progress * 100).toInt()}%" else if (v.started) fmtLong(v.duration - v.pos) + " left" else "✓ Watched"
+        state.text = if (job != null) "${(job.progress * 100).toInt()}%" else if (v.started) timeLeft(v) else "✓ Watched"
         state.setTextColor(if (job != null || v.started) Prefs.accent else SUB)
         work.visibility = if (job != null) View.VISIBLE else View.GONE
         work.value = job?.progress ?: 0f
@@ -735,7 +735,7 @@ class SettingsScreen(a: MainActivity) : Screen(a) {
         head("App")
         line("Scan for new videos", "") {
             a.say("Scanning the phone…")
-            bg({ Library.deepScan() }) { r -> Library.refresh { a.refreshAll(); a.say(r.fold({ if (it == 0) "No new videos" else "Found ${countVideos(it)}" }, { "Could not scan" })) } }
+            bg({ Library.deepScan() }) { r -> Library.refresh { a.refreshAll(); Lengths.fix { a.refreshLists() }; a.say(r.fold({ if (it == 0) "No new videos" else "Found ${countVideos(it)}" }, { "Could not scan" })) } }
         }
         line("About EZ Player", "Version ${a.version}") { a.about() }
     }

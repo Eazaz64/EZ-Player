@@ -275,7 +275,7 @@ fun continueRow(a: MainActivity, list: List<Video>, open: (Video) -> Unit): View
         val card = FrameLayout(a)
         card.rounded(18)
         val img = ImageView(a).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-        Thumbs.into(img, v)
+        Thumbs.scene(img, v)
         card.addView(img, MATCH, MATCH)
         card.addView(View(a).apply {
             background = GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, intArrayOf(0xE0111827.toInt(), 0x99111827.toInt(), 0x00111827))
@@ -284,7 +284,7 @@ fun continueRow(a: MainActivity, list: List<Video>, open: (Video) -> Unit): View
         info.addView(row(a).apply {
             addView(text(a, v.title, 16f, Color.WHITE, bold).oneLine(), lp(0, WRAP, 1f))
             addView(gap(a, 8))
-            addView(text(a, fmtLong(v.duration - v.pos) + " left", 12f, Color.WHITE, semi))
+            addView(text(a, timeLeft(v), 12f, Color.WHITE, semi))
         })
         info.addView(Bar(a, 0x66FFFFFF, Color.WHITE).apply { value = if (v.duration > 0) v.pos.toFloat() / v.duration else 0f }, lp(MATCH, dp(3)).apply { topMargin = dp(8) })
         card.addView(info, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply { setMargins(dp(14), 0, dp(14), dp(12)) })

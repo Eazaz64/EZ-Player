@@ -8,7 +8,7 @@ class Video(
     val name: String,         // file name with extension
     val path: String,         // real path (for locked videos: where it came from)
     val size: Long,
-    val duration: Long,       // ms
+    @Volatile var duration: Long,   // ms, 0 while the length is not known yet
     val date: Long,           // ms
     val mediaId: Long = -1,
     val vaultId: String? = null,
@@ -28,7 +28,7 @@ class Video(
 
 /** A tile on the home page: a real folder, or a series grouped by name. */
 class Group(val key: String, val title: String, val videos: List<Video>) {
-    val time: Long = videos.sumOf { it.duration }
+    val time: Long get() = videos.sumOf { it.duration }
     val size: Long = videos.sumOf { it.size }
     val date: Long = videos.maxOfOrNull { it.date } ?: 0L
 }
@@ -181,7 +181,7 @@ fun nextUp(list: List<Video>): Video? {
 fun fmtLong(ms: Long): String {          // 2 h 10 m
     val min = (ms + 30_000) / 60_000
     return when {
-        ms <= 0 -> "0 m"
+        ms <= 0 -> "…"
         min < 1 -> "${ms / 1000} s"
         min < 60 -> "$min m"
         min >= 1200 -> "${(min + 30) / 60} h"
@@ -189,6 +189,9 @@ fun fmtLong(ms: Long): String {          // 2 h 10 m
         else -> "${min / 60} h ${min % 60} m"
     }
 }
+
+fun timeLeft(v: Video): String =
+    if (v.duration > 0) fmtLong(maxOf(1000L, v.duration - v.pos)) + " left" else "Stopped at " + fmtClock(v.pos)
 
 fun fmtClock(ms: Long): String {         // 25:31 or 1:24:32
     val s = maxOf(0, ms) / 1000
