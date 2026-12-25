@@ -29,8 +29,20 @@ class App : android.app.Application() {
         super.onCreate()
         app = this
         Prefs.init(this)
+        // If the app ever crashes, keep the reason so it can be shown at the next start
+        val normal = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            runCatching {
+                val phone = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}"
+                val v = packageManager.getPackageInfo(packageName, 0).versionName
+                crashFile.writeText("EZ Player $v, $phone\n" + android.util.Log.getStackTraceString(e).take(6000))
+            }
+            normal?.uncaughtException(t, e)
+        }
     }
 }
+
+val crashFile: java.io.File get() = java.io.File(app.filesDir, "crash.txt")
 
 class MainActivity : Activity() {
     private lateinit var frame: FrameLayout       // everything
@@ -82,11 +94,22 @@ class MainActivity : Activity() {
         push(if (allowed()) HomeScreen(this, false) else AccessScreen(this), false)
         pending = intent
         if (allowed() && !Jobs.busy) bg({ Vault.tidy() }) {}
+        showCrash()
     }
 
     override fun onNewIntent(i: Intent) {
         super.onNewIntent(i)
         pending = i
+    }
+
+    private fun showCrash() {
+        val s = runCatching { crashFile.readText() }.getOrNull() ?: return
+        crashFile.delete()
+        ask(this, "The app closed because of an error", "Copy the report and send it to Claude to get it fixed.\n\n" + s.lines().take(5).joinToString("\n") { it.trim() }.take(400), "Copy report", cancel = "Close") {
+            copy(this, s)
+            say("Report copied")
+            true
+        }
     }
 
     private fun allowed() = Environment.isExternalStorageManager()

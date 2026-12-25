@@ -330,7 +330,8 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         lockBtn.background = ripple(round(0x99111827.toInt(), 28), 28, true)
         lockBtn.visibility = View.GONE
         lockBtn.setOnLongClickListener { setLocked(false); true }
-        view.addView(lockBtn, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.BOTTOM or Gravity.START))
+        view.addView(lockBtn)
+        place()
         view.setOnApplyWindowInsetsListener { _, i ->
             val c = i.getInsets(WindowInsets.Type.displayCutout())
             insetL = c.left; insetR = c.right; insetT = c.top; insetB = c.bottom
@@ -426,8 +427,9 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     private fun place() {
         val side = dp(20)
         controls.setPadding(side + insetL, dp(12) + insetT, side + insetR, dp(8) + insetB)
-        (lockBtn.layoutParams as FrameLayout.LayoutParams).setMargins(side + insetL, 0, 0, dp(16) + insetB)
-        lockBtn.requestLayout()
+        lockBtn.layoutParams = FrameLayout.LayoutParams(dp(56), dp(56), Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(side + insetL, 0, 0, dp(16) + insetB)
+        }
     }
 
     // ---------------------------------------------------------------- opening videos
