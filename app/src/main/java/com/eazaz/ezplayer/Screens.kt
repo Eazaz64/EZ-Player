@@ -724,6 +724,9 @@ class SettingsScreen(a: MainActivity) : Screen(a) {
         head("Player")
         val sec = listOf(5, 10, 15, 30)
         pick("Double-tap skip", sec.map { "$it s" }, sec.indexOf(Prefs.skip)) { Prefs.skip = sec[it] }
+        line("Player engine", if (Prefs.engine == 0) "VLC" else "Light") {
+            choose("Player engine", listOf(0 to "VLC, plays almost everything", 1 to "Light, Google's player"), Prefs.engine) { Prefs.engine = it }
+        }
         switch("Play next video", "Starts the next episode by itself", Prefs.autoNext) { Prefs.autoNext = it }
         switch("Resume", "Continues from where you stopped", Prefs.resume) { Prefs.resume = it }
         line("Hold for speed", fmtSpeed(Prefs.hold)) { choose("Speed while holding the screen", listOf(1.5f, 2f, 3f, 4f).map { it to fmtSpeed(it) }, Prefs.hold) { Prefs.hold = it } }

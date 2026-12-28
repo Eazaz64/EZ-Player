@@ -64,6 +64,7 @@ object Prefs {
     var subLang: String get() = sp.getString("subLang", "en")!!; set(v) = put { putString("subLang", v) }
     var audioLang: String get() = sp.getString("audioLang", "en")!!; set(v) = put { putString("audioLang", v) }
     var subSize: Int get() = sp.getInt("subSize", 20); set(v) = put { putInt("subSize", v) }
+    var engine: Int get() = sp.getInt("engine", 0); set(v) = put { putInt("engine", v) }        // 0 VLC, 1 light
     var bio: String? get() = sp.getString("bio", null); set(v) = put { putString("bio", v) }
 
     var hidden: Set<String>

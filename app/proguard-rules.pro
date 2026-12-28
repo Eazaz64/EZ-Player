@@ -3,6 +3,8 @@
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -keep class androidx.media3.decoder.DecoderInputBuffer { *; }
 -keep class androidx.media3.decoder.SimpleDecoderOutputBuffer { *; }
+-keep class org.videolan.libvlc.** { *; }
+-dontwarn org.videolan.**
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn com.google.j2objc.annotations.**
 -dontwarn org.checkerframework.**

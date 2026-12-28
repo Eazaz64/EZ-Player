@@ -502,5 +502,5 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- about
 
-    fun about() = ask(this, "EZ Player", "Version $version\n\nMade by Eazaz Ahamad.\n\nPlays video with AndroidX Media3. Dolby and DTS sound use the FFmpeg decoder from the Jellyfin project (GPL 3.0).", "Close", cancel = null) { true }
+    fun about() = ask(this, "EZ Player", "Version $version\n\nMade by Eazaz Ahamad.\n\nPlays video with VLC's engine, libVLC (LGPL 2.1), and AndroidX Media3. Dolby and DTS sound use the FFmpeg decoder from the Jellyfin project (GPL 3.0).", "Close", cancel = null) { true }
 }

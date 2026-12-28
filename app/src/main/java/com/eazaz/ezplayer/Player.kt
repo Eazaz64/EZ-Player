@@ -225,10 +225,14 @@ class SeekLine(c: Context) : View(c) {
 }
 
 @UnstableApi
-class PlayerScreen(private val a: MainActivity, private var list: List<Video>, private var at: Int) {
+class PlayerScreen(private val a: MainActivity, private var list: List<Video>, private var at: Int) : VlcEvents {
     val private: Boolean = list[at].private
     private val renderers = Renderers(a)
     private val player: ExoPlayer
+    private var vlc: Vlc? = null                                     // set while VLC's engine plays the video
+    private val chosen = HashMap<String, Boolean>()                  // videos where the user or an error changed the engine
+    private val failed = HashSet<String>()
+    private var muted = false
     private val am = a.getSystemService(AudioManager::class.java)
     private var boost = 100
     private var loud: LoudnessEnhancer? = null
@@ -375,7 +379,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         playBtn = iconButton(a, R.drawable.ic_pause, "Pause", INK, 50, 24) { toggle() }
         playBtn.background = ripple(round(Color.WHITE, 25), 25)
         muteBtn = iconButton(a, R.drawable.ic_volume, "Mute", Color.WHITE, 48) {
-            player.volume = if (player.volume > 0f) 0f else 1f
+            muted = !muted
             mute()
         }
         speedBtn = text(a, "1x", 16f, Color.WHITE, bold).apply {
@@ -388,7 +392,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         line.onMove = { t, last ->
             dragging = !last
             now.text = fmtClock(t)
-            if (last) seek(t) else { player.setSeekParameters(SeekParameters.CLOSEST_SYNC); player.seekTo(t) }
+            if (last) seek(t) else jump(t, false)
             wake()
         }
         relayout()
@@ -398,7 +402,9 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     }
 
     private fun mute() {
-        val off = player.volume == 0f
+        val off = muted
+        player.volume = if (off) 0f else 1f
+        vlc?.volume(if (off) 0 else boost)
         muteBtn.setImageResource(if (off) R.drawable.ic_mute else R.drawable.ic_volume)
         muteBtn.contentDescription = if (off) "Turn sound on" else "Mute"
     }
@@ -440,12 +446,18 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         wake()
     }
 
-    private fun item(v: Video): MediaItem {
+    /** Subtitle files of a video, and which one to switch on: the newest that the user opened, else the first. */
+    private fun subtitleFiles(v: Video): Pair<List<Pair<String, Uri>>, Int> {
         val files = ArrayList<Pair<String, Uri>>()
         if (v.private) files += Vault.subtitles(v)
         else if (v.path.isNotEmpty()) files += Library.subtitlesOf(File(v.path)).map { it.name to Uri.fromFile(it) }
         val own = files.size
         extraSubs[v.key]?.forEach { files += (it.lastPathSegment ?: "Subtitle") to it }
+        return files to if (files.size > own) files.size - 1 else 0
+    }
+
+    private fun item(v: Video): MediaItem {
+        val (files, on) = subtitleFiles(v)
         val b = MediaItem.Builder().setUri(if (v.private) Uri.parse("vault://video/" + v.vaultId) else Library.uri(v))
         // The file name tells the player which reader to use when the address does not
         b.setSubtitleConfigurations(files.mapIndexed { i, (name, uri) ->
@@ -456,7 +468,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
             }
             val lang = baseName(name).substringAfterLast('.', "").takeIf { it.length in 2..3 && it.all(Char::isLetter) }?.lowercase()
             MediaItem.SubtitleConfiguration.Builder(uri).setMimeType(type).setLabel(name).setId("file$i").setLanguage(lang)
-                .setSelectionFlags(if (i == (if (files.size > own) files.size - 1 else 0)) C.SELECTION_FLAG_DEFAULT else 0).build()
+                .setSelectionFlags(if (i == on) C.SELECTION_FLAG_DEFAULT else 0).build()
         })
         return b.build()
     }
@@ -477,14 +489,148 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
             .setPreferredAudioLanguage(part["a"]?.ifEmpty { null } ?: Prefs.audioLang)
             .setPreferredTextLanguage(part["s"]?.takeIf { it.isNotEmpty() && !off } ?: Prefs.subLang)
             .build()
+        val audio = part["a"]?.ifEmpty { null } ?: Prefs.audioLang
+        val sub = part["s"]?.takeIf { it.isNotEmpty() && !off } ?: Prefs.subLang
         val begin = if (from >= 0) from else if (Prefs.resume && v.started && (v.duration <= 0 || v.pos < v.duration - 3000)) v.pos else 0L
         if (from < 0 && begin > 0) flash("Continuing from ${fmtClock(begin)}")
+        vlc?.let { old ->
+            vlc = null
+            view.removeView(old.box)
+            old.release()
+        }
+        if (chosen[v.key] ?: (Prefs.engine == 0)) return openVlc(v, begin, audio, sub, off, part["va"], part["vs"])
+        surface.visibility = View.VISIBLE
         player.setMediaItem(item(v), begin)
         player.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         player.setPlaybackParameters(PlaybackParameters(speed))
         player.prepare()
         player.play()
         a.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    // ---------------------------------------------------------------- VLC's engine
+
+    private fun openVlc(v: Video, begin: Long, audio: String, sub: String, off: Boolean, audioName: String?, textName: String?) {
+        player.stop()
+        player.clearMediaItems()
+        subs.setCues(emptyList())
+        surface.visibility = View.GONE
+        val (files, on) = subtitleFiles(v)
+        val opened = extraSubs[v.key]?.isNotEmpty() == true
+        val e = Vlc(a, v, this)
+        vlc = e
+        view.addView(e.box, 1, FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER))
+        a.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        try {
+            e.start(begin, audio, sub, files.map { it.second }, if (off && !opened) -1 else on) {
+                e.speed(speed)
+                e.volume(if (muted) 0 else boost)
+                e.audioDelay(renderers.audioDelayUs)
+                e.textDelay(renderers.textDelayUs)
+                // Tracks arrive a moment later than the picture
+                view.postDelayed({
+                    if (vlc === e) {
+                        audioName?.let { n -> e.audios().firstOrNull { plain(it.name) == n }?.let { if (it.id != e.audio) e.useAudio(it.id) } }
+                        if (off && !opened) e.useText(-1)
+                        else if (!opened) textName?.let { n -> e.texts().firstOrNull { plain(it.name) == n }?.let { e.useText(it.id) } }
+                    }
+                }, 600)
+            }
+        } catch (x: Exception) {
+            view.post { if (vlc === e) vlcError() }
+        }
+        shape()
+    }
+
+    private fun plain(s: String) = s.replace(';', ' ').replace('=', ' ')
+
+    override fun vlcReady(length: Long) {
+        ready = true
+        known(length)
+    }
+
+    override fun vlcState() = playState()
+
+    override fun vlcSize(width: Int, height: Int, pixel: Float) = sized(VideoSize(width, height, pixel))
+
+    override fun vlcEnd() = finished()
+
+    override fun vlcError() = otherEngine("Could not play this video")
+
+    /** One engine cannot play it, so give the video to the other one, once. */
+    private fun otherEngine(why: String) {
+        val v = video
+        val p = if (ready) pos() else -1L
+        if (failed.add(v.key)) {
+            chosen[v.key] = vlc == null
+            open(p)
+        } else {
+            ready = false
+            show(true)
+            flash(why, 6000)
+        }
+    }
+
+    // ---------------------------------------------------------------- one set of controls for both engines
+
+    private fun pos() = vlc?.pos ?: player.currentPosition
+    private fun dur(): Long = vlc?.length ?: player.duration
+    private fun playing() = vlc?.playing ?: player.isPlaying
+    private fun wants() = vlc?.wants ?: player.playWhenReady
+    private fun ended() = vlc?.ended ?: (player.playbackState == Player.STATE_ENDED)
+
+    private fun resume() {
+        val e = vlc
+        if (e != null) return if (e.ended) open(0) else e.play()
+        if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        player.play()
+    }
+
+    private fun pause() = vlc?.pause() ?: player.pause()
+
+    private fun rate(s: Float) = vlc?.speed(s) ?: player.setPlaybackParameters(PlaybackParameters(s))
+
+    private fun jump(t: Long, last: Boolean) {
+        val e = vlc
+        if (e != null) return if (e.ended) open(t) else e.seek(t, last)
+        player.setSeekParameters(if (last) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
+        player.seekTo(t)
+    }
+
+    private fun known(length: Long) {
+        if (length <= 0) return
+        line.length = length
+        if (video.duration <= 0) Lengths.learn(video, length)
+        end.text = fmtClock(length)
+    }
+
+    private fun playState() {
+        val w = wants()
+        playBtn.setImageResource(if (w) R.drawable.ic_pause else R.drawable.ic_play)
+        playBtn.contentDescription = if (w) "Pause" else "Play"
+        val f = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (w) a.window.addFlags(f) else a.window.clearFlags(f)
+        if (playing()) wake()
+    }
+
+    private fun finished() {
+        save()
+        if (repeatOne) return open(0)
+        if (sleepAtEnd) { sleepAtEnd = false; return show(true) }
+        if (Prefs.autoNext && at + 1 < list.size) {
+            ready = false
+            go(1)
+        } else show(true)
+    }
+
+    private fun sized(s: VideoSize) {
+        if (s.width == 0 || s.height == 0) return
+        val first = size.width == 0
+        size = s
+        if (first && !userRotated) a.requestedOrientation =
+            if (s.width * s.pixelWidthHeightRatio >= s.height) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        shape()
     }
 
     private fun go(step: Int) {
@@ -500,11 +646,11 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     private fun save() {
         if (!ready) return
         val v = video
-        val d = if (player.duration > 0) player.duration else v.duration
-        val p = player.currentPosition
+        val d = if (dur() > 0) dur() else v.duration
+        val p = pos()
         if (d <= 0) return
         v.last = System.currentTimeMillis()
-        if (p >= d - max(15_000L, d / 25) && d > 60_000 || player.playbackState == Player.STATE_ENDED) {
+        if (p >= d - max(15_000L, d / 25) && d > 60_000 || ended()) {
             v.done = true
             v.pos = 0
         } else {
@@ -515,40 +661,19 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     }
 
     private inner class Events : Player.Listener {
-        override fun onIsPlayingChanged(on: Boolean) {
-            playBtn.setImageResource(if (player.playWhenReady) R.drawable.ic_pause else R.drawable.ic_play)
-            playBtn.contentDescription = if (player.playWhenReady) "Pause" else "Play"
-            val f = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-            if (on) a.window.addFlags(f) else if (!player.playWhenReady) a.window.clearFlags(f)
-            if (on) wake()
-        }
+        override fun onIsPlayingChanged(on: Boolean) = playState()
 
         override fun onPlaybackStateChanged(s: Int) {
+            if (vlc != null) return
             if (s == Player.STATE_READY) {
                 ready = true
-                if (player.duration > 0) {
-                    line.length = player.duration
-                    if (video.duration <= 0) Lengths.learn(video, player.duration)
-                    end.text = fmtClock(player.duration)
-                }
+                known(player.duration)
             }
-            if (s == Player.STATE_ENDED) {
-                save()
-                if (sleepAtEnd) { sleepAtEnd = false; return show(true) }
-                if (Prefs.autoNext && at + 1 < list.size) {
-                    ready = false
-                    go(1)
-                } else show(true)
-            }
+            if (s == Player.STATE_ENDED) finished()
         }
 
         override fun onVideoSizeChanged(s: VideoSize) {
-            if (s.width == 0 || s.height == 0) return
-            val first = size.width == 0
-            size = s
-            if (first && !userRotated) a.requestedOrientation =
-                if (s.width * s.pixelWidthHeightRatio >= s.height) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            shape()
+            if (vlc == null) sized(s)
         }
 
         override fun onCues(c: CueGroup) = subs.setCues(c.cues)
@@ -560,16 +685,12 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         }
 
         override fun onPlayerError(e: PlaybackException) {
-            ready = false
-            show(true)
-            flash(
-                when (e.errorCode) {
-                    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "This video was not found"
-                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> "This phone cannot play this video format"
-                    else -> "Could not play this video (${e.errorCodeName})"
-                }, 6000,
-            )
+            if (vlc != null) return
+            if (e.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND) {
+                ready = false
+                show(true)
+                flash("This video was not found", 6000)
+            } else otherEngine("Could not play this video (${e.errorCodeName})")
         }
 
         override fun onTracksChanged(t: Tracks) {
@@ -581,8 +702,9 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                         .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, 0)).build()
                 }
             }
+            if (vlc != null) return
             val hasSound = t.groups.any { it.type == C.TRACK_TYPE_AUDIO }
-            if (hasSound && !t.isTypeSupported(C.TRACK_TYPE_AUDIO)) flash("The sound format of this video is not supported", 5000)
+            if (hasSound && !t.isTypeSupported(C.TRACK_TYPE_AUDIO)) view.post { if (vlc == null) otherEngine("The sound format of this video is not supported") }
         }
     }
 
@@ -592,19 +714,19 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     private val tick = object : Runnable {
         override fun run() {
             if (closed) return
-            val p = player.currentPosition
+            val p = pos()
             if (!dragging && ready) {
                 line.pos = p
                 now.text = fmtClock(p)
             }
             val t = System.currentTimeMillis()
-            if (player.isPlaying && t - lastSave > 10_000) {
+            if (playing() && t - lastSave > 10_000) {
                 lastSave = t
                 save()
             }
             if (sleepAt in 1..t) {
                 sleepAt = 0
-                player.pause()
+                pause()
                 flash("Sleep timer: paused")
             }
             view.postDelayed(this, if (visible) 250 else 1000)
@@ -612,25 +734,22 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     }
 
     private fun toggle() {
-        if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
-        if (player.playbackState == Player.STATE_IDLE) player.prepare()
-        if (player.playWhenReady) { player.pause(); save(); show(true) } else player.play()
-        if (!player.playWhenReady) playBtn.setImageResource(R.drawable.ic_play)
+        if (wants() && !ended()) { pause(); save(); show(true) } else resume()
+        playState()
         wake()
     }
 
     private fun seek(t: Long) {
-        val d = if (player.duration > 0) player.duration else line.length
+        val d = if (dur() > 0) dur() else line.length
         val to = t.coerceIn(0, max(0, d - 500))
-        player.setSeekParameters(SeekParameters.EXACT)
-        player.seekTo(to)
+        jump(to, true)
         line.pos = to
         now.text = fmtClock(to)
     }
 
     // ---------------------------------------------------------------- showing and hiding
 
-    private val hide = Runnable { if (player.isPlaying && panel == null && !dragging) show(false) }
+    private val hide = Runnable { if (playing() && panel == null && !dragging) show(false) }
 
     private fun wake() {
         view.removeCallbacks(hide)
@@ -701,6 +820,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         val my = max(0f, (vh - h) / 2)
         panX = panX.coerceIn(-mx, mx)
         panY = panY.coerceIn(-my, my)
+        vlc?.let { return it.place(vw.toInt(), vh.toInt(), panX, panY) }
         val p = surface.layoutParams as FrameLayout.LayoutParams
         if (p.width != vw.toInt() || p.height != vh.toInt()) {
             p.width = vw.toInt()
@@ -729,6 +849,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
 
     private fun setBoost(v: Int) {
         boost = v
+        vlc?.let { return it.volume(if (muted) 0 else v) }
         if (v == 100 && loud == null) return
         runCatching {
             val l = loud ?: LoudnessEnhancer(player.audioSessionId).also { loud = it }
@@ -755,9 +876,9 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         private val slop = dp(12f)
         private val single = Runnable { show(!visible) }
         private val hold = Runnable {
-            if (player.isPlaying) {
+            if (playing()) {
                 mode = 5
-                player.setPlaybackParameters(PlaybackParameters(Prefs.hold))
+                rate(Prefs.hold)
                 message.text = "${fmtSpeed(Prefs.hold)} speed"
                 message.visibility = View.VISIBLE
                 view.removeCallbacks(hideMessage)
@@ -793,7 +914,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                         0 -> if (e.actionMasked == MotionEvent.ACTION_UP) tap(v, e)
                         1 -> { if (e.actionMasked == MotionEvent.ACTION_UP) seek(target); dragging = false; flash(message.text.toString(), 400) }
                         2, 3 -> v.postDelayed({ if (mode == 0) restore() }, 700)
-                        5 -> { player.setPlaybackParameters(PlaybackParameters(speed)); hideMessage.run() }
+                        5 -> { rate(speed); hideMessage.run() }
                     }
                     mode = 0
                     wake()
@@ -813,7 +934,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                 if (abs(dx) > abs(dy)) {
                     if (!ready) { mode = 9; return }
                     mode = 1
-                    from = player.currentPosition
+                    from = pos()
                     dragging = true
                 } else {
                     mode = if (x0 < v.width / 2f) 2 else 3
@@ -844,7 +965,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                         val m = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                         runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(x * m), 0) }
                         volumeLevel.set(x)
-                        if (player.volume == 0f) { player.volume = 1f; mute() }
+                        if (muted) { muted = false; mute() }
                     }
                 }
                 4 -> if (e.pointerCount >= 2) {
@@ -884,8 +1005,8 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                 tapAt = t
                 val s = Prefs.skip * 1000L
                 when {
-                    e.x < v.width * 0.38f -> { seek(player.currentPosition - s); flash("− ${Prefs.skip} s", 600) }
-                    e.x > v.width * 0.62f -> { seek(player.currentPosition + s); flash("+ ${Prefs.skip} s", 600) }
+                    e.x < v.width * 0.38f -> { seek(pos() - s); flash("− ${Prefs.skip} s", 600) }
+                    e.x > v.width * 0.62f -> { seek(pos() + s); flash("+ ${Prefs.skip} s", 600) }
                     else -> toggle()
                 }
             } else {
@@ -1009,6 +1130,8 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     private fun tracks(text: Boolean) {
         val type = if (text) C.TRACK_TYPE_TEXT else C.TRACK_TYPE_AUDIO
         panel("", listOf("Subtitles" to { tracks(true) }, "Audio" to { tracks(false) }), if (text) 0 else 1) { c ->
+            val e = vlc
+            if (e != null) vlcTracks(c, e, text) else {
             val groups = player.currentTracks.groups.filter { it.type == type }
             val any = groups.any { it.isSelected }
             if (text) c.line("Off", null, !any) {
@@ -1029,19 +1152,45 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                     view.postDelayed({ if (panel != null) tracks(text) }, 150)
                 }
             }
+            }
             if (text) c.line("Open a subtitle file", null, false) { files(File(video.path).parentFile?.takeIf { it.isDirectory } ?: Library.root) }
             c.rule()
             if (text) {
                 c.stepper("Size", { "${Prefs.subSize}" }) { Prefs.subSize = (Prefs.subSize + it * 2).coerceIn(10, 48); textSize() }
-                c.stepper("Delay", { fmtDelay(renderers.textDelayUs) }) { renderers.textDelayUs = (renderers.textDelayUs + it * 250_000L).coerceIn(-60_000_000L, 60_000_000L) }
+                c.stepper("Delay", { fmtDelay(renderers.textDelayUs) }) { renderers.textDelayUs = (renderers.textDelayUs + it * 250_000L).coerceIn(-60_000_000L, 60_000_000L); vlc?.textDelay(renderers.textDelayUs) }
             } else {
-                c.stepper("Delay", { fmtDelay(renderers.audioDelayUs) }) { renderers.audioDelayUs = (renderers.audioDelayUs + it * 50_000L).coerceIn(-5_000_000L, 5_000_000L) }
+                c.stepper("Delay", { fmtDelay(renderers.audioDelayUs) }) { renderers.audioDelayUs = (renderers.audioDelayUs + it * 50_000L).coerceIn(-5_000_000L, 5_000_000L); vlc?.audioDelay(renderers.audioDelayUs) }
                 c.stepper("Volume boost", { "$boost%" }) { setBoost((boost + it * 10).coerceIn(100, 200)) }
             }
         }
     }
 
-    private fun textSize() = subs.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, Prefs.subSize.toFloat())
+    private fun vlcTracks(c: LinearLayout, e: Vlc, text: Boolean) {
+        val all = if (text) e.texts() else e.audios()
+        val on = if (text) e.textTrack else e.audio
+        fun use(id: Int, key: String, value: String) {
+            if (text) e.useText(id) else e.useAudio(id)
+            remember(key, value)
+            view.postDelayed({ if (panel != null && vlc === e) tracks(text) }, 200)
+        }
+        if (text) c.line("Off", null, on < 0) { use(-1, "s", "off") }
+        else if (all.isEmpty()) c.addView(text(a, "This video has no sound.", 14f, 0xFFA9B3C4.toInt()).apply { setPadding(0, dp(12), 0, dp(12)) })
+        for (t in all) c.line(t.name, t.info.ifEmpty { null }, t.id == on) {
+            if (text) remember("s", "")
+            use(t.id, if (text) "vs" else "va", plain(t.name))
+        }
+    }
+
+    private val newSize = Runnable { if (vlc != null && !closed) { val p = pos(); save(); open(p) } }
+
+    private fun textSize() {
+        subs.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, Prefs.subSize.toFloat())
+        // VLC reads the size only when it starts, so continue from the same place once the user is done
+        if (vlc != null) {
+            view.removeCallbacks(newSize)
+            view.postDelayed(newSize, 1500)
+        }
+    }
 
     private fun fmtDelay(us: Long) = String.format(Locale.US, "%.2f s", us / 1_000_000.0)
 
@@ -1053,7 +1202,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         val good = all.filter { it.extension.lowercase() in setOf("srt", "ass", "ssa", "vtt") }
         for (f in good) c.line(f.name, "Subtitle, ${fmtSize(f.length())}", false) {
             extraSubs.getOrPut(video.key) { ArrayList() }.add(Uri.fromFile(f))
-            val p = player.currentPosition
+            val p = pos()
             save()
             val own = if (private) Vault.subtitles(video).size else if (video.path.isNotEmpty()) Library.subtitlesOf(File(video.path)).size else 0
             wantFile = "file" + (own + extraSubs[video.key]!!.size - 1)
@@ -1067,7 +1216,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     private fun speeds(): Unit = panel("Speed") { c ->
         for (s in listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 4f)) c.line(fmtSpeed(s), if (s == 1f) "Normal" else null, s == speed) {
             speed = s
-            player.setPlaybackParameters(PlaybackParameters(s))
+            rate(s)
             speedBtn.text = fmtSpeed(s)
             closePanel()
         }
@@ -1107,6 +1256,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
             player.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             more()
         }
+        c.line("Player engine", if (vlc != null) "VLC, plays almost everything" else "Light", false) { engines() }
         if (list.size > 2) c.line("Shuffle the list", null, false) {
             list = listOf(v) + (list - v).shuffled()
             at = 0
@@ -1114,7 +1264,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
             flash("Shuffled")
         }
         c.line("Sleep timer", if (sleepAtEnd) "At the end of this video" else if (sleepAt > 0) "In ${fmtLong(sleepAt - System.currentTimeMillis())}" else "Off", false) { sleep() }
-        val f = player.videoFormat
+        val f = if (vlc == null) player.videoFormat else null
         val info = listOfNotNull(
             if (size.width > 0) "${size.width} × ${size.height}" else null,
             f?.sampleMimeType?.substringAfter('/')?.uppercase(),
@@ -1122,6 +1272,22 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
             v.size.takeIf { it > 0 }?.let { fmtSize(it) },
         ).joinToString(", ")
         c.line(v.name, info, false) {}
+    }
+
+    private fun engines(): Unit = panel("Player engine") { c ->
+        val v = video
+        fun use(on: Boolean) {
+            closePanel()
+            if (on == (vlc != null)) return
+            val p = pos()
+            save()
+            failed.remove(v.key)
+            chosen[v.key] = on
+            open(p)
+        }
+        c.line("VLC", "Plays almost every video", vlc != null) { use(true) }
+        c.line("Light", "Google's player, for normal files", vlc == null) { use(false) }
+        c.addView(text(a, "This is for the video that is open. The normal choice is in Settings.", 13f, 0xFFA9B3C4.toInt()).apply { setPadding(0, dp(12), 0, 0) })
     }
 
     private fun sleep(): Unit = panel("Sleep timer") { c ->
@@ -1141,7 +1307,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     fun leave() {
         if (closed) return
         save()
-        player.pause()
+        pause()
     }
 
     fun release() {
@@ -1151,6 +1317,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         view.removeCallbacks(tick)
         view.removeCallbacks(hide)
         view.removeCallbacks(hideMessage)
+        vlc?.release()
         loud?.release()
         player.release()
     }
