@@ -233,6 +233,8 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     private val chosen = HashMap<String, Boolean>()                  // videos where the user or an error changed the engine
     private val failed = HashSet<String>()
     private var muted = false
+    private var goOn = false                                         // it was playing when the app was left
+    private var away = -1L                                           // where VLC was closed when the app was left
     private val am = a.getSystemService(AudioManager::class.java)
     private var boost = 100
     private var loud: LoudnessEnhancer? = null
@@ -473,7 +475,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         return b.build()
     }
 
-    private fun open(from: Long = -1L) {
+    private fun open(from: Long = -1L, paused: Boolean = false) {
         val v = video
         ready = false
         if (from < 0) { size = VideoSize.UNKNOWN; wantFile = null }
@@ -498,19 +500,19 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
             view.removeView(old.box)
             old.release()
         }
-        if (chosen[v.key] ?: (Prefs.engine == 0)) return openVlc(v, begin, audio, sub, off, part["va"], part["vs"])
+        if (chosen[v.key] ?: (Prefs.engine == 0)) return openVlc(v, begin, audio, sub, off, part["va"], part["vs"], paused)
         surface.visibility = View.VISIBLE
         player.setMediaItem(item(v), begin)
         player.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         player.setPlaybackParameters(PlaybackParameters(speed))
         player.prepare()
-        player.play()
+        player.playWhenReady = !paused
         a.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     // ---------------------------------------------------------------- VLC's engine
 
-    private fun openVlc(v: Video, begin: Long, audio: String, sub: String, off: Boolean, audioName: String?, textName: String?) {
+    private fun openVlc(v: Video, begin: Long, audio: String, sub: String, off: Boolean, audioName: String?, textName: String?, paused: Boolean) {
         player.stop()
         player.clearMediaItems()
         subs.setCues(emptyList())
@@ -522,16 +524,16 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         view.addView(e.box, 1, FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER))
         a.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         try {
-            e.start(begin, audio, sub, files.map { it.second }, if (off && !opened) -1 else on) {
-                e.speed(speed)
+            e.start(begin, audio, sub, files.map { it.second }, if (off && !opened) -1 else on, paused) {
+                if (speed != 1f) e.speed(speed)
                 e.volume(if (muted) 0 else boost)
-                e.audioDelay(renderers.audioDelayUs)
-                e.textDelay(renderers.textDelayUs)
+                if (renderers.audioDelayUs != 0L) e.audioDelay(renderers.audioDelayUs)
+                if (renderers.textDelayUs != 0L) e.textDelay(renderers.textDelayUs)
                 // Tracks arrive a moment later than the picture
                 view.postDelayed({
                     if (vlc === e) {
                         audioName?.let { n -> e.audios().firstOrNull { plain(it.name) == n }?.let { if (it.id != e.audio) e.useAudio(it.id) } }
-                        if (off && !opened) e.useText(-1)
+                        if (off && !opened) { if (e.textTrack >= 0) e.useText(-1) }
                         else if (!opened) textName?.let { n -> e.texts().firstOrNull { plain(it.name) == n }?.let { e.useText(it.id) } }
                     }
                 }, 600)
@@ -591,10 +593,10 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
 
     private fun rate(s: Float) = vlc?.speed(s) ?: player.setPlaybackParameters(PlaybackParameters(s))
 
-    private fun jump(t: Long, last: Boolean) {
+    private fun jump(t: Long, last: Boolean, exact: Boolean = false) {
         val e = vlc
-        if (e != null) return if (e.ended) open(t) else e.seek(t, last)
-        player.setSeekParameters(if (last) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
+        if (e != null) return if (e.ended) open(t) else e.seek(t, last, exact)
+        player.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
         player.seekTo(t)
     }
 
@@ -739,10 +741,10 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         wake()
     }
 
-    private fun seek(t: Long) {
+    private fun seek(t: Long, exact: Boolean = false) {
         val d = if (dur() > 0) dur() else line.length
         val to = t.coerceIn(0, max(0, d - 500))
-        jump(to, true)
+        jump(to, true, exact)
         line.pos = to
         now.text = fmtClock(to)
     }
@@ -900,7 +902,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> if (e.pointerCount == 2 && mode != 5) {
                     v.removeCallbacks(hold)
-                    if (mode == 1) hideMessage.run()
+                    if (mode == 1) { seek(from); dragging = false; hideMessage.run() }
                     mode = 4
                     dist = spread(e)
                     zoom0 = zoom
@@ -912,7 +914,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                     v.removeCallbacks(hold)
                     when (mode) {
                         0 -> if (e.actionMasked == MotionEvent.ACTION_UP) tap(v, e)
-                        1 -> { if (e.actionMasked == MotionEvent.ACTION_UP) seek(target); dragging = false; flash(message.text.toString(), 400) }
+                        1 -> { seek(if (e.actionMasked == MotionEvent.ACTION_UP) target else from); dragging = false; flash(message.text.toString(), 400) }
                         2, 3 -> v.postDelayed({ if (mode == 0) restore() }, 700)
                         5 -> { rate(speed); hideMessage.run() }
                     }
@@ -935,6 +937,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                     if (!ready) { mode = 9; return }
                     mode = 1
                     from = pos()
+                    target = from
                     dragging = true
                 } else {
                     mode = if (x0 < v.width / 2f) 2 else 3
@@ -955,6 +958,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                     view.removeCallbacks(hideMessage)
                     line.pos = target
                     now.text = fmtClock(target)
+                    jump(target, false)       // the picture follows the finger
                 }
                 2, 3 -> {
                     val x = (start - dy / (v.height * 0.7f)).coerceIn(0f, 1f)
@@ -1005,8 +1009,8 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
                 tapAt = t
                 val s = Prefs.skip * 1000L
                 when {
-                    e.x < v.width * 0.38f -> { seek(pos() - s); flash("− ${Prefs.skip} s", 600) }
-                    e.x > v.width * 0.62f -> { seek(pos() + s); flash("+ ${Prefs.skip} s", 600) }
+                    e.x < v.width * 0.38f -> { seek(pos() - s, true); flash("− ${Prefs.skip} s", 600) }
+                    e.x > v.width * 0.62f -> { seek(pos() + s, true); flash("+ ${Prefs.skip} s", 600) }
                     else -> toggle()
                 }
             } else {
@@ -1181,7 +1185,7 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
         }
     }
 
-    private val newSize = Runnable { if (vlc != null && !closed) { val p = pos(); save(); open(p) } }
+    private val newSize = Runnable { if (vlc != null && !closed) { val p = pos(); val w = wants(); save(); open(p, !w) } }
 
     private fun textSize() {
         subs.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, Prefs.subSize.toFloat())
@@ -1307,7 +1311,27 @@ class PlayerScreen(private val a: MainActivity, private var list: List<Video>, p
     fun leave() {
         if (closed) return
         save()
-        pause()
+        val p = if (ended()) 0L else pos()
+        goOn = wants() && !ended()
+        val e = vlc
+        if (e == null) return pause()
+        // VLC loses its drawing surface when the app is left, so close the video properly now
+        away = p
+        ready = false
+        vlc = null
+        view.removeView(e.box)
+        e.release()
+    }
+
+    /** The app is on the screen again: show the same place, and go on if it was playing. */
+    fun comeBack() {
+        val p = away
+        away = -1
+        val go = goOn
+        goOn = false
+        if (closed) return
+        if (p >= 0) open(p, !go) else if (go) resume()
+        if (!go && !locked) show(true)
     }
 
     fun release() {

@@ -93,7 +93,7 @@ class MainActivity : Activity() {
         }
         push(if (allowed()) HomeScreen(this, false) else AccessScreen(this), false)
         pending = intent
-        if (allowed() && !Jobs.busy) bg({ Vault.tidy(); Thumbs.removeOld() }) {}
+        if (allowed() && !Jobs.busy) bg({ if (Prefs.engine == 0) Vlc.warm(); Vault.tidy(); Thumbs.removeOld() }) {}
         showCrash()
     }
 
@@ -127,6 +127,11 @@ class MainActivity : Activity() {
             Lengths.fix { refreshLists() }
             pending?.let { pending = null; openFromOutside(it) }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        player?.comeBack()
     }
 
     override fun onStop() {
